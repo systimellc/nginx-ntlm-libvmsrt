@@ -1,0 +1,74 @@
+# Copyright (C) Bruli, 2026
+#
+# This library is free software; you can redistribute it and/or
+# modify it under the terms of the GNU Lesser General Public
+# License as published by the Free Software Foundation; either
+# version 2.1 of the License, or (at your option) any later version.
+#
+# This library is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# Lesser General Public License for more details.
+#
+# You should have received a copy of the GNU Lesser General Public
+# License along with this library; if not, see
+# <https://www.gnu.org/licenses/>.
+#
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+# nginx addon build script for ngx_http_upstream_ntlm_module
+#
+#   make -C /path/to/vmsrt                               (once: libvmsrt.a)
+#   ./configure --add-module=/path/to/nginx              (static)
+#   ./configure --add-dynamic-module=/path/to/nginx      (load_module)
+#
+# VMSRT: all memory of the module comes from VMSRT zones, and its strings
+# are descriptors. The library is linked into the module as an archive:
+# one file to install, and the module can never meet a libvmsrt other than
+# the one it was tested with. Location: $VMSRT, default ../vmsrt.
+
+ngx_addon_name=ngx_http_upstream_ntlm_module
+# --exclude-libs: the VMSRT routines stay private to the module; the module
+# neither exports LIB$/STR$ names nor binds to another module's copy of them
+NTLM_LIBS="-Wl,--exclude-libs,libvmsrt.a"
+NTLM_DIR="$ngx_addon_dir/.."
+NTLM_VMSRT="${VMSRT:-$NTLM_DIR/vmsrt}"
+# the base library's descriptor module (DSC_IN, the report of a program
+# error, mem_move): compiled into the module. Its accessors (dscacc.h:
+# every byte, element and character by offset or index through its
+# descriptor, coding standard 21) are a header only.
+NTLM_COMMON="${NTLM_COMMON:-$NTLM_DIR/common}"
+
+# -fno-builtin: no C library for memory or strings (coding standard 11) -
+# without it GCC turns dsc.c's measuring loop back into a strlen call.
+# nginx has no flags per module: in a static build this applies to all of
+# nginx (correct, only nginx's own small copies are no longer inlined);
+# the Debian package builds the module dynamic, where it applies to the
+# module alone.
+CFLAGS="$CFLAGS -fno-builtin"
+
+if [ ! -f "$NTLM_VMSRT/libvmsrt.a" ]; then
+    echo "$0: error: $NTLM_VMSRT/libvmsrt.a not found (make -C $NTLM_VMSRT, or set VMSRT=)"
+    exit 1
+fi
+
+if test -n "$ngx_module_link"; then
+    ngx_module_type=HTTP
+    ngx_module_name=ngx_http_upstream_ntlm_module
+    ngx_module_incs="$NTLM_VMSRT/include $NTLM_COMMON"
+    ngx_module_deps="$NTLM_COMMON/dsc.h $NTLM_COMMON/dscacc.h"
+    ngx_module_srcs="$ngx_addon_dir/ngx_http_upstream_ntlm_module.c $NTLM_COMMON/dsc.c"
+    ngx_module_libs="$NTLM_VMSRT/libvmsrt.a $NTLM_LIBS -lpthread"
+    if [ "$ngx_module_link" = DYNAMIC ]; then
+        # export only the module table (see the .map file)
+        ngx_module_libs="$ngx_module_libs -Wl,--version-script=$ngx_addon_dir/ngx_http_upstream_ntlm_module.map"
+    fi
+
+    . auto/module
+else
+    HTTP_MODULES="$HTTP_MODULES ngx_http_upstream_ntlm_module"
+    NGX_ADDON_SRCS="$NGX_ADDON_SRCS $ngx_addon_dir/ngx_http_upstream_ntlm_module.c $NTLM_COMMON/dsc.c"
+    NGX_ADDON_DEPS="$NGX_ADDON_DEPS $NTLM_COMMON/dsc.h $NTLM_COMMON/dscacc.h"
+    CORE_INCS="$CORE_INCS $NTLM_VMSRT/include $NTLM_COMMON"
+    CORE_LIBS="$CORE_LIBS $NTLM_VMSRT/libvmsrt.a $NTLM_LIBS -lpthread"
+fi

@@ -1,0 +1,17 @@
+# toolchain.txt - names that the compiler and the linker put into an
+# object or a shared object by themselves, each with its reason
+#
+# No line of the sources calls one of these. They are listed so that the
+# checks of what a source takes from outside itself (vmsrt/calls.txt,
+# common/calls.txt, nginx/calls.txt) can be checks of everything: a name
+# that is on no list fails them, whoever asked for it.
+#
+#   name   reason      one name a line; # starts a comment
+
+__stack_chk_fail             the stack protector (-fstack-protector): called when a canary was overwritten; the process ends
+__tls_get_addr               the address of a thread's own variable in a shared object (VMSRT: the status of a thread's last allocation)
+_GLOBAL_OFFSET_TABLE_        position-independent code: the linker's table of addresses, not a call
+__cxa_finalize               the start files of a shared object: its destructors when it is unloaded (weak)
+__gmon_start__               the start files: profiling, if a profiler is linked (weak, normally absent)
+_ITM_registerTMCloneTable    the start files: transactional memory, if its library is linked (weak, normally absent)
+_ITM_deregisterTMCloneTable  the same

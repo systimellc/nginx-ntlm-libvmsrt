@@ -1,0 +1,18 @@
+# Build output of make check, make test and the build scripts; the project
+# itself ships without it. Test programs are named one by one, since their
+# sources sit next to them (vrt_test.c beside vrt_test).
+/build/
+*.o
+*.a
+*.so
+__pycache__/
+/test/t_ngx*
+/vmsrt/test/syms/
+/vmsrt/test/vrt_test
+/vmsrt/test/vrt_test_plain
+/vmsrt/test/vrt_test_O0
+/vmsrt/test/vrt_mem_test
+/vmsrt/test/vrt_mem_test_lib
+/vmsrt/test/vrt_mem_test_O0
+/vmsrt/test/ots_sdesc64_test_O0
+/vmsrt/test/ots_sdesc64_test_O2

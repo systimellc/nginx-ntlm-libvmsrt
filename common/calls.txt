@@ -1,0 +1,29 @@
+# calls.txt - every name the descriptor module (dsc.c) takes from the C
+# library and the compiler's run time, each with its reason
+#
+# dsc.c handles strings and memory through VMSRT (coding standard 11). What
+# it calls beyond VMSRT is its report of a program error and of a fault -
+# written with the system call, with the call stack - and the signals of
+# that report. None of it allocates. "make check-calls" fails for a call
+# that is not listed here or in vmsrt/toolchain.txt; "make check-linked"
+# fails for any name the linked module takes from outside that is on no
+# list at all.
+#
+# The list is a file of its own, so that the build of the module (tools/
+# build-nginx-module.sh), which runs without Python, checks the module it
+# has just linked against the same lines.
+#
+#   name   reason      one name a line; # starts a comment
+
+# ---- the report of a program error (coding standards 15 and 20)
+write               system call: the report, written to stderr from the caller's buffer; nothing is allocated (dsc.c, stderr_line)
+dladdr              module and symbol of a return address in the report, from the loader's own tables; the process ends after the report (dsc.c, stack_lines)
+_Unwind_Backtrace   the call stack of the report (the compiler's unwinder, libgcc_s)
+_Unwind_GetIP       the return address of one frame of it
+
+# ---- the report of a segmentation fault (dsc.c, dsc_fault_init)
+sigaction           sets the handler of SIGSEGV and SIGBUS, and the default action back
+sigemptyset         the empty signal mask of that handler
+raise               the fault's signal again after its report: the default action ends the process
+alarm               the watchdog of a fault report that hangs (dsc.c, fault_signal)
+pause               a second faulting thread waits for the end the first brings (dsc.c, fault_signal)

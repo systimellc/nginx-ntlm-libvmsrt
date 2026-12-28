@@ -1,0 +1,23 @@
+# calls.txt - every name the nginx module takes from the C library, each
+# with its reason
+#
+# The module's own source calls two system interfaces and nothing else of
+# the C library: no memory function, no string function - those come from
+# VMSRT and dsc.c (coding standard 11). What dsc.c and VMSRT call stands in
+# their own lists (common/calls.txt, vmsrt/calls.txt), what the compiler and
+# the linker add in vmsrt/toolchain.txt. "make check-calls" holds each
+# source to its own list; "make check-linked" and the build of the module
+# hold the linked module to all of them together. A new call needs a line
+# here, where a review sees it.
+#
+# With _FORTIFY_SOURCE the headers of glibc turn some calls into a checked
+# entry point of the same call (__NAME_chk). Which ones depends on the
+# compiler and on the version of glibc, so each has its own line beside the
+# call it stands for, and one that has none fails the check.
+#
+#   name   reason      one name a line; # starts a comment
+#
+# the nginx module
+recv               MSG_PEEK on a parked backend connection: is it still open (no byte is taken)
+__errno_location   errno: why that recv gave nothing, read right after it (EAGAIN: nothing to read, the connection is open)
+__recv_chk         the same call through the compiler's check of the buffer's length (_FORTIFY_SOURCE)

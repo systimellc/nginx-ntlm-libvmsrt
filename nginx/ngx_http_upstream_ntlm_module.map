@@ -1,0 +1,15 @@
+/*
+ * Copyright (C) Bruli, 2026
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ *
+ * Linker version script for the dynamic module: nginx needs only the
+ * module table (ngx_modules, ngx_module_names, ngx_module_order). Everything
+ * else -- the module's functions, the descriptor module, VMSRT -- stays local, so nothing
+ * in the .so binds to a same-named symbol of another module or library.
+ */
+{
+    global:
+        ngx_module*;
+    local:
+        *;
+};

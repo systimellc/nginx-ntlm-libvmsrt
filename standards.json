@@ -1,0 +1,91 @@
+{
+  "about": "The settings of the coding-standard checks for this project, nginx-ntlm-libvmsrt (standards/tools/standards.py says what this file is; CODING-STANDARDS.md has the rules and where the project stands). Paths are relative to this directory.",
+  "fnheader": {
+    "product": [
+      "nginx"
+    ],
+    "product_files": [],
+    "vmsrt": [
+      "vmsrt/src",
+      "vmsrt/include"
+    ],
+    "context": [
+      "common"
+    ],
+    "skip": {},
+    "no_check": {},
+    "no_check_files": [],
+    "callers_outside": false
+  },
+  "check_dsc": {
+    "sources": [
+      "nginx"
+    ],
+    "context": [
+      "common",
+      "vmsrt/include"
+    ],
+    "skip": {},
+    "pair_ok": {},
+    "cstr_ok": {
+      "ngx_ntlm_z_is": "the nginx module: nginx hands a module's name over as a C string; measured here, once (z_len), and compared as a view"
+    },
+    "ptrlen_ok": {}
+  },
+  "check_jumps": {
+    "sources": [
+      "nginx"
+    ],
+    "strict": {
+      "nginx/ngx_http_upstream_ntlm_module.c": {
+        "returns": 17,
+        "why": "failures only, each looked at: a configuration nginx must refuse (a duplicate or invalid directive, keepalive around ntlm, a balancer directive after ntlm, a module built without SSL in an nginx with it), memory that could not be had (a zone, a block of one, a node of the tree, a cleanup record of nginx), the init of the balancer below failing, and a balancer that is not built on round robin"
+      }
+    }
+  },
+  "check_buffers": {
+    "sources": [
+      "nginx"
+    ],
+    "context": [
+      "common"
+    ],
+    "includes": [
+      "vmsrt/include",
+      "common",
+      "test/ngx"
+    ],
+    "variants": {
+      "nginx/ngx_http_upstream_ntlm_module.c": [
+        [],
+        [
+          "-DNGX_SSL=1",
+          "-DNGX_HTTP_SSL=1",
+          "-DNGX_COMPAT=1"
+        ],
+        [
+          "-DNGX_COMPAT=1"
+        ],
+        [
+          "-DNGX_SSL=1",
+          "-DNGX_HTTP_SSL=1",
+          "-DNGX_COMPAT=1",
+          "-DNGX_HTTP_UPSTREAM_ZONE=1",
+          "-DNGX_STANDIN_RESOLVE=1"
+        ],
+        [
+          "-DNGX_SSL=1",
+          "-DNGX_HTTP_SSL=1",
+          "-DNGX_COMPAT=1",
+          "-DNGX_NTLM_BT_T=2"
+        ]
+      ]
+    },
+    "accessors": {
+      "common/dscacc.h": "the accessors: the one place where an offset or an index meets an address - each read, write and copy checked against its descriptor, and a place outside it a program error (CODING-STANDARDS.md, rule 21). From the repository the standards come from, without its accessors for the wide text of Windows (w_at, w_put, wz_len): this project is built for Linux only"
+    },
+    "strict": {
+      "nginx": "the nginx module: client addresses, the Authorization header, the words of its directive, round robin's tried bitmap, nginx's module table and the nodes of the tree of binding records - every one through its descriptor"
+    }
+  }
+}
