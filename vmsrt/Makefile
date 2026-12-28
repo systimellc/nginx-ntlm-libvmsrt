@@ -142,10 +142,22 @@ test/ots_sdesc64_test_O2: test/ots_sdesc64_test.c $(TESTDEPS)
 	$(CC) -std=gnu11 -O2 -g -Wall $(SANITIZE) -fno-builtin -pthread -Iinclude -Isrc -o $@ \
 	    test/ots_sdesc64_test.c $(SRCS)
 
+# The entries of a zone's lists, damaged the way a write past the end of the
+# block in front damages them - links, sizes, footers, free blocks somebody
+# built, a list made a ring or cut short - and array descriptors of up to
+# 255 dimensions. With the sanitizers, and without them at -O0 for the
+# reason given at vrt_test_O0: a link read from an entry that has just been
+# refused shows only where the compiler does not leave the read out.
+test/vrt_lists_test: test/vrt_lists_test.c $(TESTDEPS)
+	$(CC) $(TESTFLAGS) -Iinclude -Isrc -o $@ test/vrt_lists_test.c $(SRCS)
+test/vrt_lists_test_O0: test/vrt_lists_test.c $(TESTDEPS)
+	$(CC) -std=gnu11 -O0 -g -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude -Isrc -o $@ \
+	    test/vrt_lists_test.c $(SRCS)
+
 # The zones keep their memory until the process ends, which the sanitizer
 # must not report as a leak (detect_leaks=0).
-TESTS_SAN   = test/vrt_test test/vrt_mem_test test/ots_sdesc64_test_O0 test/ots_sdesc64_test_O2
-TESTS_PLAIN = test/vrt_test_plain test/vrt_test_O0 test/vrt_mem_test_lib test/vrt_mem_test_O0
+TESTS_SAN   = test/vrt_test test/vrt_lists_test test/vrt_mem_test test/ots_sdesc64_test_O0 test/ots_sdesc64_test_O2
+TESTS_PLAIN = test/vrt_test_plain test/vrt_test_O0 test/vrt_lists_test_O0 test/vrt_mem_test_lib test/vrt_mem_test_O0
 test: $(TESTS_SAN) $(TESTS_PLAIN) check-syms
 	for t in $(TESTS_PLAIN); do ./$$t || exit 1; done
 	for t in $(TESTS_SAN); do ASAN_OPTIONS=detect_leaks=0 ./$$t || exit 1; done

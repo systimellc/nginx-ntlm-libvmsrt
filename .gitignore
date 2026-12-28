@@ -11,6 +11,8 @@ __pycache__/
 /vmsrt/test/vrt_test
 /vmsrt/test/vrt_test_plain
 /vmsrt/test/vrt_test_O0
+/vmsrt/test/vrt_lists_test
+/vmsrt/test/vrt_lists_test_O0
 /vmsrt/test/vrt_mem_test
 /vmsrt/test/vrt_mem_test_lib
 /vmsrt/test/vrt_mem_test_O0

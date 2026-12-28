@@ -55,6 +55,15 @@
  * new block), LIB$VERIFY_VM_ZONE (all blocks), LIB$SHOW_VM_ZONE,
  * VRT$VM_CHECK, and the STR$ routines for dynamic strings. A damaged
  * header or trailer yields LIB$_BADTAGVAL and the block is not touched.
+ * A block that is not allocated - free, or parked on a lookaside list -
+ * keeps the links of its list in its header and carries a keyed sum of
+ * its own. An entry of a list is examined, its place and its sum, before
+ * the allocator takes it, follows its links or merges it with a
+ * neighbour (fnode_ok, la_ok, neighbours_ok); one that does not pass
+ * yields LIB$_BADTAGVAL too, and nothing is read or written where its
+ * links point. The free list as a whole is held to its form as well: its
+ * head has no node before it, and it ends at the last of the nodes the
+ * zone counts.
  * VRT_VM_CHECK=full verifies the whole zone on every LIB$GET/FREE_VM,
  * VRT_VM_CHECK=abort aborts the process on the first damaged block.
  *
@@ -150,8 +159,11 @@ typedef struct blkhdr {
 } blkhdr;
 
 /*
- * A free block reuses its own data area for the list links and ends with a
- * footer (its size), so the next block can find its start when merging.
+ * A free block keeps the links of the free list in its header, where an
+ * allocated block has its requested size and its checksum, and ends with
+ * two words: a keyed sum of its address and its size (FSUM; fnode_ok says
+ * what it is for) and a footer, its size, so the next block can find its
+ * start when merging.
  */
 typedef struct fblk {             /* free block in the first-fit list   */
     size_t       head;
@@ -159,7 +171,7 @@ typedef struct fblk {             /* free block in the first-fit list   */
     uint32_t     magic;
     struct fblk *next;
     struct fblk *prev;
-} fblk;                           /* + size_t footer at the block end    */
+} fblk;                           /* + FSUM and FOOT at the block end    */
 
 /*
  * An area is one mapping. Its control data sits at the start of the mapping
@@ -198,6 +210,7 @@ typedef struct zone {
     lib$vm_page_rtn get_page, free_page;
     area           *areas;
     fblk           *free_head;
+    uint64_t        nfree;            /* nodes in the free list         */
     lalist          la[MAX_LISTS];
     int             nla;
     uint64_t        mapped, inuse_bytes, inuse_blocks, gets, frees;
@@ -219,6 +232,14 @@ static size_t          g_pagesize;
 #define HEAD(b)     (((blkhdr *) (b))->head)
 #define BSIZE(b)    (HEAD(b) & ~F_MASK)
 #define FOOT(b, s)  (*(size_t *) ((char *) (b) + (s) - sizeof(size_t)))
+/* The keyed sum of a free block, sixteen bytes before its end: the word in
+ * front of the footer, and aligned in every zone (a block's address and its
+ * size are multiples of the zone's alignment, which is at least 16). Both
+ * words lie where an allocated block has its trailer or the bytes behind
+ * it, never in the bytes a caller was given - what a free fill left there
+ * stays as it is. */
+#define FTAIL       16
+#define FSUM(b, s)  (*(uint64_t *) ((char *) (b) + (s) - FTAIL))
 
 /* ---- header / trailer --------------------------------------------- */
 /*
@@ -633,6 +654,52 @@ static void trailer_vals(const zone *z, const char *b, uint64_t n, uint64_t t[2]
 }
 
 /*
+* Function: list_sum
+*
+* Description: The keyed sum of a block that lies in one of zone z's lists: a
+*              free block of the free list (link 0), or a block parked on a
+*              lookaside list (link: what its link holds, the address of the
+*              block parked before it). It is made of the zone's key, the
+*              address of the block, its size and flags - without F_PINUSE,
+*              which the block in front changes - and the link, each in a round
+*              of its own: of two values that are only XORed into one round,
+*              one could be changed against the other so that the sum stayed
+*              the same.
+*
+*              What it is for: an allocated block has the checksum of its
+*              header (hdr_sum). A free or a parked block had none, and what a
+*              write past the end of the block in front of it made of its size
+*              or of its link was believed (fnode_ok has the whole of it). Like
+*              hdr_sum it is no cipher: who can read a sum and knows the
+*              address it belongs to can work the key out. It stops what a
+*              write alone can do.
+*
+* Parameters:
+*
+*       Parameter  Datatype  const/volatile  Input/Output/Both
+*       z          zone *    const           IN
+*       b          char *    const           IN
+*       link       uint64_t  -               IN
+*
+* Side effects: None.
+*
+* Change history:
+*
+*   Date        Designer    Coder        What was changed
+*   2026-12-28  Bruli       Claude       New: a keyed sum for the blocks of the free list and the lookaside lists
+*
+* Copyright: (C) Bruli, 2026
+*
+*/
+static uint64_t list_sum(const zone *z, const char *b, uint64_t link)
+{
+    const blkhdr *h = (const blkhdr *) b;
+    uint64_t s = mix64((uint64_t) (uintptr_t) b ^ z->secret ^ 0x4C4953542153554DULL);   /* "LIST!SUM" */
+    s = mix64(s ^ (uint64_t) (h->head & ~F_PINUSE));
+    return mix64(s ^ link);
+}
+
+/*
 * Function: set_tags
 *
 * Description: Writes the header fields and the trailer of the allocated block
@@ -787,10 +854,60 @@ static void set_hdr(zone *z, char *b, size_t head)
 }
 
 /*
-* Function: link_free
+* Function: make_free
 *
-* Description: Puts the free block at b at the head of zone z's list of free
-*              blocks.
+* Description: Makes the size bytes at b a free block of zone z and puts it at
+*              the head of the zone's list of free blocks: the header (pin:
+*              F_PINUSE if the block in front of it is in use, else 0), the
+*              keyed sum and the footer at its end (list_sum, FSUM, FOOT), and
+*              the links. The zone's count of the list's nodes goes up by one
+*              (nfree).
+*
+*              One routine for the three places where a free block comes into
+*              being - a new area, the rest of a block that was split, a block
+*              that is given back - so that none of them can leave the sum out:
+*              a free block without it is one the next LIB$GET_VM refuses.
+*
+* Parameters:
+*
+*       Parameter  Datatype  const/volatile  Input/Output/Both
+*       z          zone *    -               IN/OUT
+*       b          char *    -               IN/OUT
+*       size       size_t    -               IN
+*       pin        size_t    -               IN
+*
+* Side effects: None.
+*
+* Change history:
+*
+*   Date        Designer    Coder        What was changed
+*   2026-12-05  Bruli       Claude       Header added
+*   2026-12-28  Bruli       Claude       Was link_free: writes the header, the keyed sum and the footer as well
+*   2026-12-28  Bruli       Claude       Counts the node (nfree)
+*
+* Copyright: (C) Bruli, 2026
+*
+*/
+static void make_free(zone *z, char *b, size_t size, size_t pin)
+{
+    fblk *f = (fblk *) b;
+    set_hdr(z, b, size | pin);
+    FSUM(b, size) = list_sum(z, b, 0);
+    FOOT(b, size) = size;
+    f->prev = NULL;
+    f->next = z->free_head;
+    if (z->free_head) z->free_head->prev = f;
+    z->free_head = f;
+    z->nfree++;
+}
+
+/*
+* Function: unlink_free
+*
+* Description: Takes the free block at b out of zone z's list of free blocks
+*              and out of the zone's count of the list's nodes (nfree). The
+*              caller has examined the node (fnode_ok): the two links that pass
+*              it by are written into its neighbours.
 *
 * Parameters:
 *
@@ -804,36 +921,7 @@ static void set_hdr(zone *z, char *b, size_t head)
 *
 *   Date        Designer    Coder        What was changed
 *   2026-12-05  Bruli       Claude       Header added
-*
-* Copyright: (C) Bruli, 2026
-*
-*/
-static void link_free(zone *z, char *b)
-{
-    fblk *f = (fblk *) b;
-    f->prev = NULL;
-    f->next = z->free_head;
-    if (z->free_head) z->free_head->prev = f;
-    z->free_head = f;
-}
-
-/*
-* Function: unlink_free
-*
-* Description: Takes the free block at b out of zone z's list of free blocks.
-*
-* Parameters:
-*
-*       Parameter  Datatype  const/volatile  Input/Output/Both
-*       z          zone *    -               OUT
-*       b          char *    -               IN/OUT
-*
-* Side effects: None.
-*
-* Change history:
-*
-*   Date        Designer    Coder        What was changed
-*   2026-12-05  Bruli       Claude       Header added
+*   2026-12-28  Bruli       Claude       Counts the node out (nfree)
 *
 * Copyright: (C) Bruli, 2026
 *
@@ -844,6 +932,7 @@ static void unlink_free(zone *z, char *b)
     if (f->prev) f->prev->next = f->next;
     else z->free_head = f->next;
     if (f->next) f->next->prev = f->prev;
+    z->nfree--;
 }
 
 /*
@@ -852,7 +941,7 @@ static void unlink_free(zone *z, char *b)
 * Description: QUICK_FIT rounds the request to multiples of the zone's block
 *              size, so neighbouring sizes share one lookaside list (OpenVMS
 *              semantics). The minimum block must be able to hold the free-list
-*              node and footer once it is freed.
+*              node, its keyed sum and its footer once it is freed.
 *
 * Parameters:
 *
@@ -906,6 +995,7 @@ static size_t block_size_for(zone *z, uint64_t nbytes)
 *
 *   Date        Designer    Coder        What was changed
 *   2026-12-05  Bruli       Claude       Header added
+*   2026-12-28  Bruli       Claude       The area's one free block made by make_free, with its keyed sum
 *
 * Copyright: (C) Bruli, 2026
 *
@@ -945,12 +1035,10 @@ static area *area_new(zone *z, size_t need)
     a->first = m + ahdr;
     bsz = (want - ahdr - z->hdr) & ~(z->align - 1);
     a->end = a->first + bsz;
-    set_hdr(z, a->first, bsz | F_PINUSE);
-    FOOT(a->first, bsz) = bsz;
     /* the sentinel at the end looks allocated: free() never merges past
      * the end of the area, and the verifier knows where the walk ends   */
     set_hdr(z, a->end, F_CINUSE);                     /* sentinel        */
-    link_free(z, a->first);
+    make_free(z, a->first, bsz, F_PINUSE);
     a->next = z->areas;
     z->areas = a;
     z->mapped += want;
@@ -1027,35 +1115,127 @@ static area *area_of(zone *z, const char *p)
 /* first fit                                                          */
 /* ================================================================== */
 /*
- * A free block keeps the links of the free list in what was its data, right
- * behind its header - where a write that runs past the end of the allocated
- * block in front of it lands. Links followed and rewritten as they stand
- * would be an attacker's tool: a block whose two links were written over
- * is taken out of a list with "prev->next = next; next->prev = prev" - a
- * pointer of the writer's choosing stored at an address of the writer's
- * choosing, by the next LIB$GET_VM, which then returns success. The
- * header and trailer checks do not see it: they look at allocated blocks.
+ * A free block keeps the links of the free list in its header, sixteen
+ * bytes behind its start - where a write that runs past the end of the
+ * allocated block in front of it lands, right after the size. Links
+ * followed and rewritten as they stand would be an attacker's tool: a
+ * block whose two links were written over is taken out of a list with
+ * "prev->next = next; next->prev = prev" - a pointer of the writer's
+ * choosing stored at an address of the writer's choosing, by the next
+ * LIB$GET_VM, which then returns success. A size written over is as good:
+ * believed, it makes the allocator hand out a block that reaches into the
+ * blocks behind it. The header and trailer checks do not see either: they
+ * look at allocated blocks.
  *
- * So a node is checked before anything of it is used (fnode_ok, below):
- * by ff_alloc for every node it comes to on its walk, and by
- * neighbours_ok for a free block next to one that is being allocated,
- * freed or verified - the blocks ff_free merges with. A node that does not
- * pass is damage like a header written over: it is reported
- * (LIB$_BADTAGVAL), counted, and nothing is read from or written to where
- * its links point.
+ * So an entry of a list is examined before anything of it is used:
+ *
+ *   - a free block by fnode_ok: by ff_alloc for every node it comes to on
+ *     its walk, and by neighbours_ok for a free block next to one that is
+ *     being allocated, freed or verified - the blocks ff_free merges with;
+ *   - a parked block by la_ok: by LIB$GET_VM before it takes it from its
+ *     lookaside list;
+ *   - both by LIB$VERIFY_VM_ZONE on its walks of the lists, and the free
+ *     blocks by LIB$SHOW_VM_ZONE, which lists them (of a lookaside list it
+ *     prints the size and the count, not the entries).
+ *
+ * An entry that does not pass is damage like a header written over: it is
+ * reported (LIB$_BADTAGVAL), counted, and nothing is read from or written
+ * to where its links point. It is examined where it lies, before it is
+ * taken out of its list, so that there is nothing to put back: a block
+ * that was taken and then found to lie next to damage used to be given
+ * back through ff_free, which merged it with the very neighbour that had
+ * not passed.
+ *
+ * Two things are asked of an entry. Its place: an address inside an area
+ * of the zone, a size that ends inside that area, and for a free block
+ * the two nodes it names, which must be free blocks themselves and name
+ * it in return. And its keyed sum (list_sum): the place alone can be
+ * imitated - a size with the matching number where the footer would lie,
+ * a whole node built in a block the writer was given - and the sum, which
+ * holds the zone's key and the block's address, cannot be made by someone
+ * who can only write. (Who can also read a sum can work the key out; that
+ * is said at list_sum.)
+ *
+ * The links of a free block are not in its sum: they change whenever a
+ * neighbour comes or goes, and the sum would have to be made anew in two
+ * other blocks each time. What can be done with the links of real free
+ * blocks alone, the form of the list refuses:
+ *
+ *   - A ring: the head is given a previous node, and that node the head as
+ *     its next. Every node still names its neighbours and is named by
+ *     them, and a walk for a size that none of them has would never end.
+ *     So the head of the list has no node before it (fnode_ok). With that
+ *     a walk from the head comes to no node twice: a link that led back to
+ *     a node the walk has passed would have to be answered by that node
+ *     naming the walk's present node as its previous - and it names the
+ *     node the walk came to it from or, being the head, none.
+ *   - A list cut short: a next link is set to 0. The node passes, and the
+ *     free blocks behind it would be lost to the zone without a word. So
+ *     the zone counts the nodes of its list (nfree - in the control block,
+ *     which lies in a mapping of its own and not among the blocks), and a
+ *     walk takes a next link of 0 from the last of them only (ff_alloc). A
+ *     cut that no walk has come to yet is found by LIB$VERIFY_VM_ZONE,
+ *     which counts the free blocks of the areas against the nodes of the
+ *     list.
  */
+/*
+* Function: fblk_ok
+*
+* Description: Is the memory at b a free block that zone z made? Its address
+*              first - aligned and inside an area of the zone - so that a link
+*              that points anywhere else is refused without reading what it
+*              points to; then its header (magic, zone, not in use, a size that
+*              is a block's and ends inside the area), the footer that repeats
+*              the size, and the keyed sum of address and size (list_sum). 1 if
+*              all of it holds, else 0. z->mtx held.
+*
+* Parameters:
+*
+*       Parameter  Datatype  const/volatile  Input/Output/Both
+*       z          zone *    -               IN/OUT
+*       b          char *    const           IN
+*
+* Side effects: None.
+*
+* Change history:
+*
+*   Date        Designer    Coder        What was changed
+*   2026-12-28  Bruli       Claude       New: a free block by itself, the first half of fnode_ok
+*
+* Copyright: (C) Bruli, 2026
+*
+*/
+static int fblk_ok(zone *z, const char *b)
+{
+    const fblk *f = (const fblk *) b;
+    area *a = NULL;
+    size_t fs = 0;
+    int ok = !((uintptr_t) b & (z->align - 1));
+    if (ok) {
+        a = area_of(z, b);
+        ok = a != NULL;
+    }
+    if (ok) {
+        fs = f->head & ~F_MASK;
+        ok = f->magic == BLK_MAGIC && f->zone == z->id && !(f->head & (F_CINUSE | F_LOOKASIDE)) &&
+             fs >= z->minblk && !(fs & (z->align - 1)) && fs <= (size_t) (a->end - b) &&
+             FOOT(b, fs) == fs && FSUM(b, fs) == list_sum(z, b, 0);
+    }
+    return ok;
+}
+
 /*
 * Function: fnode_ok
 *
-* Description: Is f a free block of zone z, and does the free list hold it
-*              where it says? Its address first - aligned and inside an area of
-*              the zone - so that a link that points anywhere else is refused
-*              without reading what it points to; then its header (magic, zone,
-*              not in use, a size that is a block's and ends inside the area)
-*              and the footer that repeats the size; then the list: the node
-*              before it must name it as its next and the node behind it as its
-*              previous (the head of the list for one without a previous). 1 if
-*              all of it holds, else 0. z->mtx held.
+* Description: Is f a free block of zone z (fblk_ok), and does the free list
+*              hold it where it says? The node before it must be a free block
+*              and name f as its next, the node behind it must be one and name
+*              f as its previous. The head of the list, and only the head, has
+*              no previous node: a head that names one is how a list is made a
+*              ring. Each neighbour is examined like the node itself before it
+*              is read, so that what unlink_free will write - the two links
+*              that pass f by - goes into the link of a block this zone made,
+*              and nowhere else. 1 if all of it holds, else 0. z->mtx held.
 *
 * Parameters:
 *
@@ -1069,37 +1249,120 @@ static area *area_of(zone *z, const char *p)
 *
 *   Date        Designer    Coder        What was changed
 *   2026-12-22  Bruli       Claude       New: the check of a free-list node before its links are used
+*   2026-12-28  Bruli       Claude       The node and both neighbours must carry the zone's keyed sum (fblk_ok)
+*   2026-12-28  Bruli       Claude       A node with a previous one is not the head: links that make the list a ring are refused
 *
 * Copyright: (C) Bruli, 2026
 *
 */
 static int fnode_ok(zone *z, const fblk *f)
 {
-    const char *b = (const char *) f;
-    area *a = NULL;
-    size_t fs = 0;
-    int ok = !((uintptr_t) b & (z->align - 1));
-    if (ok) {
-        a = area_of(z, b);
-        ok = a != NULL;
-    }
-    if (ok) {
-        fs = f->head & ~F_MASK;
-        ok = f->magic == BLK_MAGIC && f->zone == z->id && !(f->head & (F_CINUSE | F_LOOKASIDE)) &&
-             fs >= z->minblk && !(fs & (z->align - 1)) && fs <= (size_t) (a->end - b) &&
-             FOOT(b, fs) == fs;
-    }
-    /* each neighbour's address is checked like the node's own before the
-     * neighbour is read */
+    int ok = fblk_ok(z, (const char *) f);
+    /* the head of the list is the one node without a previous one */
     if (ok && f->prev)
-        ok = !((uintptr_t) f->prev & (z->align - 1)) && area_of(z, (const char *) f->prev) != NULL &&
-             f->prev->next == f;
+        ok = z->free_head != f && fblk_ok(z, (const char *) f->prev) && f->prev->next == f;
     else if (ok)
         ok = z->free_head == f;
     if (ok && f->next)
-        ok = !((uintptr_t) f->next & (z->align - 1)) && area_of(z, (const char *) f->next) != NULL &&
-             f->next->prev == f;
+        ok = fblk_ok(z, (const char *) f->next) && f->next->prev == f;
     return ok;
+}
+
+/*
+ * Checking the neighbours on every get and free catches an overrun close
+ * to the call that caused it: an overflow of block A damages the header of
+ * the block after A, which is checked when either is used.
+ *
+ * It is also what makes ff_free safe. ff_free reads the header of the
+ * block behind the one it frees and, if that says "free", takes it out of
+ * the free list to merge with it; it does the same with a free block in
+ * front, which it finds by the size in that block's footer. Each of them
+ * is examined here first, as ff_free is going to use it - the end of the
+ * area as well: its header is what an overflow of the area's last block
+ * reaches, and written over so that it said "free" it was merged with
+ * like a block, through whatever stood where its links would be.
+ */
+/*
+* Function: neighbours_ok
+*
+* Description: The blocks at the two ends of block b of zone z: SS$_NORMAL if
+*              they are what ff_free may merge b with or leave alone,
+*              LIB$_BADTAGVAL (reported and counted) if one of them is not,
+*              LIB$_BADBLOADR if b lies in no area of the zone. b's own size
+*              has been examined by the caller - an allocated block's by its
+*              checksum (block_of), a free or a parked one's by fnode_ok or
+*              la_ok.
+*
+*              Behind b: the end of the area must still be marked as that; an
+*              allocated block must have intact tags (a parked one is not
+*              looked at - nothing merges with it); a free one must be a node
+*              the free list holds (fnode_ok). In front of b, if b's header
+*              says the block there is free: the size in that block's footer is
+*              held against the area before it is used to find the block, and
+*              the block must be a node of the free list of exactly that size.
+*
+* Parameters:
+*
+*       Parameter  Datatype  const/volatile  Input/Output/Both
+*       z          zone *    -               IN/OUT
+*       b          char *    -               IN/OUT
+*
+* Side effects: Through report_bad: writes files, pipes or devices; may end the
+*               process.
+*
+* Change history:
+*
+*   Date        Designer    Coder        What was changed
+*   2026-12-05  Bruli       Claude       Header added
+*   2026-12-22  Bruli       Claude       A free next block and the free predecessor must be nodes of the free list (fnode_ok); the footer's size is held against the area at both ends
+*   2026-12-28  Bruli       Claude       The end of the area must still be marked as that: ff_free reads its header
+*   2026-12-28  Bruli       Claude       Stands before ff_alloc, which examines a block before it takes it
+*
+* Copyright: (C) Bruli, 2026
+*
+*/
+static unsigned int neighbours_ok(zone *z, char *b)
+{
+    char *n = b + BSIZE(b);
+    area *a = area_of(z, b);
+    int k = 0;
+    if (!a) return LIB$_BADBLOADR;
+    if (n == a->end) {
+        /* the end of the area: in use and without a size, as area_new made
+         * it; F_PINUSE alone changes, with the block in front */
+        if (((blkhdr *) n)->magic != BLK_MAGIC || ((blkhdr *) n)->zone != z->id ||
+            (HEAD(n) & ~F_PINUSE) != F_CINUSE)
+            k = 1;
+    } else if (!(HEAD(n) & F_CINUSE)) {
+        /* a block that says it is free - a header written over with zeros
+         * says so too: ff_free would unlink it */
+        if (!fnode_ok(z, (const fblk *) n)) k = 1;
+    } else if (!(HEAD(n) & F_LOOKASIDE)) {
+        k = tags_bad(z, n);
+    }
+    if (k != 0) {
+        report_bad(z, n, k);
+        return LIB$_BADTAGVAL;
+    }
+    if (!(HEAD(b) & F_PINUSE)) {
+        size_t psz = *(size_t *) (b - sizeof(size_t));
+        char *pb;
+        /* The footer's size against the area first: b - psz must not leave
+         * it at either end. A huge psz wraps around to an address above b,
+         * which "pb < a->first" alone let through - and an address formed
+         * outside the area is one C does not define, whatever is done with
+         * it afterwards. */
+        if (psz < z->minblk || psz > (size_t) (b - a->first)) {
+            report_bad(z, b, 1);
+            return LIB$_BADTAGVAL;
+        }
+        pb = b - psz;
+        if (!fnode_ok(z, (const fblk *) pb) || BSIZE(pb) != psz) {
+            report_bad(z, pb, 1);
+            return LIB$_BADTAGVAL;
+        }
+    }
+    return SS$_NORMAL;
 }
 
 /*
@@ -1109,11 +1372,16 @@ static int fnode_ok(zone *z, const fblk *f)
 *              only if the remainder can still be a block of its own; otherwise
 *              the caller gets the whole block. This wastes a few bytes but
 *              never leaves fragments that no request can use.
-*              LIB$M_VM_NO_EXTEND: no new area after the first one. Every node
-*              of the free list is checked before its size or its links are
-*              used (fnode_ok): a damaged one ends the walk, is reported, and
-*              NULL is returned with errno EFAULT, which get_common answers
-*              with LIB$_BADTAGVAL.
+*              LIB$M_VM_NO_EXTEND: no new area after the first one.
+*
+*              Every node of the free list is examined before its size or its
+*              links are used (fnode_ok); the list must end at the last of the
+*              nodes the zone counts, not before it (nfree); and the node that
+*              fits is examined with the blocks at its two ends before it is
+*              taken out of the list (neighbours_ok). Damage ends the walk and
+*              is reported; NULL is returned with errno EFAULT, which
+*              get_common answers with LIB$_BADTAGVAL. The list is then as it
+*              was.
 *
 * Parameters:
 *
@@ -1121,14 +1389,17 @@ static int fnode_ok(zone *z, const fblk *f)
 *       z          zone *    -               IN/OUT
 *       bs         size_t    -               IN
 *
-* Side effects: Through report_bad: writes files, pipes or devices; may end the
-*               process.
+* Side effects: Through neighbours_ok, report_bad: writes files, pipes or
+*               devices; may end the process.
 *
 * Change history:
 *
 *   Date        Designer    Coder        What was changed
 *   2026-12-05  Bruli       Claude       Header added
 *   2026-12-22  Bruli       Claude       Every node of the free list is checked before its size and links are used (fnode_ok); a damaged one is reported, not followed
+*   2026-12-28  Bruli       Claude       The block that fits examined with its neighbours before it is taken
+*   2026-12-28  Bruli       Claude       The rest of a split block made by make_free; a taken block loses its sum
+*   2026-12-28  Bruli       Claude       A next link of 0 is taken from the last node the zone counts only: a list cut short is found
 *
 * Copyright: (C) Bruli, 2026
 *
@@ -1137,12 +1408,19 @@ static char *ff_alloc(zone *z, size_t bs)
 {
     for (;;) {
         fblk *f;
+        uint64_t seen = 0;                             /* nodes of this walk */
         for (f = z->free_head; f; f = f->next) {
             size_t fs, pin;
             char *b = (char *) f;
-            /* before its size is believed and its links are followed or
-             * rewritten (see fnode_ok) */
-            if (!fnode_ok(z, f)) {
+            seen++;
+            /* The node, before its size is believed and its links are
+             * followed or rewritten (see fnode_ok). And the end of the
+             * list: the node whose next link is 0 is the last of the nodes
+             * the zone counts, and no other is - a link set to 0 would
+             * otherwise end the walk early, the free blocks behind it lost
+             * and nothing reported. The link is read only from a node that
+             * passed. */
+            if (!fnode_ok(z, f) || (f->next == NULL) != (seen == z->nfree)) {
                 report_bad(z, b, 1);
                 errno = EFAULT;
                 return NULL;
@@ -1150,15 +1428,24 @@ static char *ff_alloc(zone *z, size_t bs)
             fs = f->head & ~F_MASK;
             pin = f->head & F_PINUSE;
             if (fs < bs) continue;
+            /* The block that fits, with the blocks at its two ends, while
+             * it still lies in the list: a block next to damage is never
+             * handed out, and one that was not taken does not have to be
+             * put back (neighbours_ok reports what it finds). */
+            if (!VRT$OK(neighbours_ok(z, b))) {
+                errno = EFAULT;
+                return NULL;
+            }
             unlink_free(z, b);
             if (fs - bs >= z->minblk) {
-                char *r = b + bs;
-                size_t rest = fs - bs;
-                set_hdr(z, r, rest | F_PINUSE);
-                FOOT(r, rest) = rest;
-                link_free(z, r);
+                /* the rest gets its sum where the whole block had its own */
+                make_free(z, b + bs, fs - bs, F_PINUSE);
                 set_hdr(z, b, bs | pin | F_CINUSE);
             } else {
+                /* the sum goes with the free block it stood for: left
+                 * behind, it would vouch for a header that was written
+                 * back to "free" */
+                FSUM(b, fs) = 0;
                 set_hdr(z, b, fs | pin | F_CINUSE);
                 HEAD(b + fs) |= F_PINUSE;
             }
@@ -1174,7 +1461,9 @@ static char *ff_alloc(zone *z, size_t bs)
 *
 * Description: Immediate coalescing with both neighbours: two free blocks are
 *              never adjacent. The verifier relies on this invariant (two
-*              adjacent free blocks mean damage).
+*              adjacent free blocks mean damage). The caller has examined both
+*              neighbours (neighbours_ok): what is merged with here is taken
+*              out of the free list by its links.
 *
 * Parameters:
 *
@@ -1188,6 +1477,7 @@ static char *ff_alloc(zone *z, size_t bs)
 *
 *   Date        Designer    Coder        What was changed
 *   2026-12-05  Bruli       Claude       Header added
+*   2026-12-28  Bruli       Claude       The merged block made by make_free; the sum of a block merged in front ends
 *
 * Copyright: (C) Bruli, 2026
 *
@@ -1206,14 +1496,16 @@ static void ff_free(zone *z, char *b)
         size_t psz = *(size_t *) (b - sizeof(size_t));
         char *p = b - psz;
         unlink_free(z, p);
+        /* its sum would lie in the middle of the merged block and vouch
+         * for a header at p that was written back to the old size (the sum
+         * of a block merged from behind lies where the new one goes) */
+        FSUM(p, psz) = 0;
         sz += psz;
         pin = HEAD(p) & F_PINUSE;
         b = p;
     }
-    set_hdr(z, b, sz | pin);
-    FOOT(b, sz) = sz;
+    make_free(z, b, sz, pin);
     HEAD(b + sz) &= ~F_PINUSE;
-    link_free(z, b);
 }
 
 /* ================================================================== */
@@ -1266,6 +1558,61 @@ static lalist *la_find(zone *z, size_t bs, int create)
         return &z->la[z->nla++];
     }
     return NULL;
+}
+
+/*
+* Function: la_ok
+*
+* Description: Is the memory at b a block parked on the lookaside list l of
+*              zone z? Its address first - aligned and inside an area of the
+*              zone - so that a link that points anywhere else is refused
+*              without reading what it points to. (An address that passes has
+*              its header in mapped memory: at the worst a part of it lies in
+*              the header that ends the area.) Then its header: magic, zone, in
+*              use and parked, a size the list holds that ends inside the area.
+*              Then the keyed sum of its address, its size and its link
+*              (list_sum), which release_block wrote when it parked the block.
+*              1 if all of it holds, else 0. z->mtx held.
+*
+*              One routine for the two that follow a lookaside list, LIB$GET_VM
+*              and the verifier: each asked this of a parked block in its own
+*              words, and the two did not ask the same.
+*
+* Parameters:
+*
+*       Parameter  Datatype  const/volatile  Input/Output/Both
+*       z          zone *    -               IN/OUT
+*       l          lalist *  const           IN
+*       b          char *    const           IN
+*
+* Side effects: None.
+*
+* Change history:
+*
+*   Date        Designer    Coder        What was changed
+*   2026-12-28  Bruli       Claude       New: a parked block examined in one place, with its size and keyed sum
+*
+* Copyright: (C) Bruli, 2026
+*
+*/
+static int la_ok(zone *z, const lalist *l, const char *b)
+{
+    const blkhdr *h = (const blkhdr *) b;
+    area *a = NULL;
+    size_t bs = 0;
+    int ok = !((uintptr_t) b & (z->align - 1));
+    if (ok) {
+        a = area_of(z, b);
+        ok = a != NULL;
+    }
+    if (ok) {
+        bs = h->head & ~F_MASK;
+        ok = h->magic == BLK_MAGIC && h->zone == z->id &&
+             (h->head & (F_CINUSE | F_LOOKASIDE)) == (F_CINUSE | F_LOOKASIDE) &&
+             bs >= l->bsize && !(bs & (z->align - 1)) && bs <= (size_t) (a->end - b) &&
+             h->hcheck == list_sum(z, b, (uint64_t) (uintptr_t) *(char *const *) (b + 16));
+    }
+    return ok;
 }
 
 /* ================================================================== */
@@ -1430,6 +1777,7 @@ static void desc_text(const struct dsc$descriptor *d, char *out, size_t n)
 *   2026-12-05  Bruli       Claude       Header added
 *   2026-12-08  Bruli       Claude       A guard page behind the control block
 *   2026-12-27  Bruli       Claude       0.5.1: the name of a zone without one ("ZONE_<id>") built without snprintf; VRT_VM_CHECK read with env_value
+*   2026-12-28  Bruli       Claude       The smallest block holds a free block's keyed sum beside its footer
 *
 * Copyright: (C) Bruli, 2026
 *
@@ -1525,8 +1873,8 @@ unsigned int lib$create_vm_zone(unsigned int *zone_id,
     z->align = align;
     z->hdr = align > HDR_MIN ? align : HDR_MIN;
     z->minblk = VRT$ALIGN_UP(z->hdr + TRAILER_LEN, align);
-    if (z->minblk < VRT$ALIGN_UP(sizeof(fblk) + sizeof(size_t), align))
-        z->minblk = VRT$ALIGN_UP(sizeof(fblk) + sizeof(size_t), align);
+    if (z->minblk < VRT$ALIGN_UP(sizeof(fblk) + FTAIL, align))
+        z->minblk = VRT$ALIGN_UP(sizeof(fblk) + FTAIL, align);
     /* GRND_NONBLOCK: a process must not stall at start-up for this key. If
      * no entropy is available yet (very early boot) or getrandom() is
      * missing or filtered, address and time still make the key differ
@@ -1583,6 +1931,7 @@ unsigned int lib$create_vm_zone(unsigned int *zone_id,
 *
 *   Date        Designer    Coder        What was changed
 *   2026-12-05  Bruli       Claude       Header added
+*   2026-12-28  Bruli       Claude       The count of the free list's nodes is cleared with the list
 *
 * Copyright: (C) Bruli, 2026
 *
@@ -1597,6 +1946,7 @@ static void zone_clear(zone *z)
     }
     z->areas = NULL;
     z->free_head = NULL;
+    z->nfree = 0;
     if (z->alg == LIB$K_VM_FIXED) {
         z->la[0].head = NULL;
         z->la[0].count = 0;
@@ -1688,81 +2038,14 @@ unsigned int lib$reset_vm_zone(const unsigned int *zone_id)
 static unsigned int verify_locked(zone *z);
 
 /*
- * Checking the neighbours on every get and free catches an overrun close
- * to the call that caused it: an overflow of block A damages the header of
- * the block after A, which is checked when either is used. The free
- * predecessor is checked because ff_free() would merge with it: a damaged
- * footer would otherwise make us merge with a wrong address.
- */
-/*
-* Function: neighbours_ok
-*
-* Description: neighbours of block b: next allocated block must be intact; a
-*              free one - the next or the predecessor - must be a node the free
-*              list holds (fnode_ok), because ff_free takes it out of the list
-*              to merge with it. The size in the predecessor's footer is held
-*              against the area before it is used to find the predecessor.
-*
-* Parameters:
-*
-*       Parameter  Datatype  const/volatile  Input/Output/Both
-*       z          zone *    -               IN/OUT
-*       b          char *    -               IN/OUT
-*
-* Side effects: Through report_bad: writes files, pipes or devices; may end the
-*               process.
-*
-* Change history:
-*
-*   Date        Designer    Coder        What was changed
-*   2026-12-05  Bruli       Claude       Header added
-*   2026-12-22  Bruli       Claude       A free next block and the free predecessor must be nodes of the free list (fnode_ok); the footer's size is held against the area at both ends
-*
-* Copyright: (C) Bruli, 2026
-*
-*/
-static unsigned int neighbours_ok(zone *z, char *b)
-{
-    char *n = b + BSIZE(b);
-    area *a = area_of(z, b);
-    int k;
-    if (!a) return LIB$_BADBLOADR;
-    if (n < a->end && (HEAD(n) & F_CINUSE) && !(HEAD(n) & F_LOOKASIDE) &&
-        (k = tags_bad(z, n)) != 0) {
-        report_bad(z, n, k);
-        return LIB$_BADTAGVAL;
-    }
-    /* a next block that says it is free: ff_free would unlink it to merge.
-     * (A header written over with zeros says "free" too.) */
-    if (n < a->end && !(HEAD(n) & F_CINUSE) && !fnode_ok(z, (const fblk *) n)) {
-        report_bad(z, n, 1);
-        return LIB$_BADTAGVAL;
-    }
-    if (!(HEAD(b) & F_PINUSE)) {
-        size_t psz = *(size_t *) (b - sizeof(size_t));
-        char *pb;
-        /* the footer's size against the area first: b - psz must not leave
-         * it at either end (a huge psz wraps around to an address above b,
-         * which "pb < a->first" alone let through) */
-        if (psz < z->minblk || psz > (size_t) (b - a->first)) {
-            report_bad(z, b, 1);
-            return LIB$_BADTAGVAL;
-        }
-        pb = b - psz;
-        if (((blkhdr *) pb)->magic != BLK_MAGIC || BSIZE(pb) != psz || (HEAD(pb) & F_CINUSE) ||
-            !fnode_ok(z, (const fblk *) pb)) {
-            report_bad(z, pb, 1);
-            return LIB$_BADTAGVAL;
-        }
-    }
-    return SS$_NORMAL;
-}
-
-/*
  * The lookaside link is stored in the header (offset 16, the nbytes slot,
  * unused while the block is parked), not in the data: the free fill
  * pattern stays intact, and a write into a freed block's data cannot
- * redirect the list.
+ * redirect the list. Behind the link, where an allocated block has the
+ * checksum of its header, a parked block has the keyed sum of its address,
+ * its size and that link (list_sum): what a write past the end of the block
+ * in front made of the size or of the link is found before the block is
+ * taken (la_ok).
  */
 /*
 * Function: release_block
@@ -1781,6 +2064,7 @@ static unsigned int neighbours_ok(zone *z, char *b)
 *
 *   Date        Designer    Coder        What was changed
 *   2026-12-05  Bruli       Claude       Header added
+*   2026-12-28  Bruli       Claude       A parked block gets the keyed sum of its address, its size and its link
 *
 * Copyright: (C) Bruli, 2026
 *
@@ -1791,6 +2075,7 @@ static void release_block(zone *z, char *b)
     if (l) {
         HEAD(b) |= F_LOOKASIDE;
         *(char **) (b + 16) = l->head;
+        ((blkhdr *) b)->hcheck = list_sum(z, b, (uint64_t) (uintptr_t) l->head);
         l->head = b;
         l->count++;
     } else {
@@ -1808,8 +2093,12 @@ static void release_block(zone *z, char *b)
 *              fixed-size zone); with full checking the zone is verified first.
 *              The block comes from a lookaside list where one has it, from the
 *              free list or a new area otherwise, and gets its header and
-*              trailer. SS$_NORMAL or the failure status (LIB$_BADBLOSIZ,
-*              LIB$_INSVIRMEM, the verification's).
+*              trailer. Whichever list it comes from, the entry and the blocks
+*              at its two ends are examined before it is taken (la_ok,
+*              fnode_ok, neighbours_ok): damage is answered with
+*              LIB$_BADTAGVAL, and the lists are then as they were. SS$_NORMAL
+*              or the failure status (LIB$_BADBLOSIZ, LIB$_BADTAGVAL,
+*              LIB$_PAGLIMEXC, LIB$_INSVIRMEM, the verification's).
 *
 * Parameters:
 *
@@ -1827,6 +2116,8 @@ static void release_block(zone *z, char *b)
 *   Date        Designer    Coder        What was changed
 *   2026-12-05  Bruli       Claude       Header added
 *   2026-12-22  Bruli       Claude       A damaged free list is answered with LIB$_BADTAGVAL, not with LIB$_INSVIRMEM
+*   2026-12-28  Bruli       Claude       A block is examined before it is taken, not put back after (ff_free merged)
+*   2026-12-28  Bruli       Claude       A parked block examined by la_ok: its zone, its size and its keyed sum too
 *
 * Copyright: (C) Bruli, 2026
 *
@@ -1853,17 +2144,23 @@ static unsigned int get_common(uint64_t nbytes, void *base,
     }
     bs = z->alg == LIB$K_VM_FIXED ? z->fixed_bs : block_size_for(z, nbytes);
     l = la_find(z, bs, 0);
+    /* Whichever list the block comes from, it is examined where it lies -
+     * the entry, and the blocks at its two ends - before it is taken: a
+     * damaged entry must not route the allocator to an address of somebody's
+     * choosing, and a block next to damage is never handed out. Nothing is
+     * taken that would have to be put back (ff_alloc does the same for the
+     * free list). */
     if (l && l->head) {
         b = l->head;
-        /* check the parked block before following its link: a damaged list
-         * entry must not route the allocator to an arbitrary address. The
-         * area test comes first, so a wild link is refused without reading
-         * the memory it points to */
-        if (((uintptr_t) b & (z->align - 1)) || !area_of(z, b) ||
-            ((blkhdr *) b)->magic != BLK_MAGIC || !(HEAD(b) & F_LOOKASIDE)) {
+        if (!la_ok(z, l, b)) {
             report_bad(z, b, 1);
+            st = LIB$_BADTAGVAL;
+        } else {
+            st = neighbours_ok(z, b);
+        }
+        if (!VRT$OK(st)) {
             vrt$$mutex_unlock(&z->mtx);
-            return LIB$_BADTAGVAL;
+            return st;
         }
         l->head = *(char **) (b + 16);
         l->count--;
@@ -1871,21 +2168,16 @@ static unsigned int get_common(uint64_t nbytes, void *base,
     } else {
         errno = 0;
         b = ff_alloc(z, bs);
-    }
-    if (!b) {
-        /* EFAULT: ff_alloc came to a node of the free list that is none
-         * (fnode_ok) - damage, which must not be taken for a lack of
-         * memory: a program would free something and try again */
-        st = errno == EFAULT ? LIB$_BADTAGVAL
-             : (z->page_limit && errno == ENOSPC) ? LIB$_PAGLIMEXC : LIB$_INSVIRMEM;
-        vrt$$mutex_unlock(&z->mtx);
-        return st;
-    }
-    /* never hand out a block next to damage: put it back and report */
-    if (!VRT$OK(st = neighbours_ok(z, b))) {
-        release_block(z, b);
-        vrt$$mutex_unlock(&z->mtx);
-        return st;
+        if (!b) {
+            /* EFAULT: ff_alloc came to a node of the free list that is
+             * none, to a list that ends before its last node, or to a block
+             * next to damage - which must not be taken for a lack of
+             * memory: a program would free something and try again */
+            st = errno == EFAULT ? LIB$_BADTAGVAL
+                 : (z->page_limit && errno == ENOSPC) ? LIB$_PAGLIMEXC : LIB$_INSVIRMEM;
+            vrt$$mutex_unlock(&z->mtx);
+            return st;
+        }
     }
     set_tags(z, b, nbytes);
     z->gets++;
@@ -2411,16 +2703,19 @@ unsigned int lib$free_vm_page(const unsigned int *number_of_pagelets,
 *                no two adjacent free blocks (coalescing is immediate);
 *                a free block's footer equals its size;
 *                the walk ends exactly at the sentinel;
-*                the free list holds as many blocks as the walk found, all in the zone;
-*                lookaside lists hold parked blocks of their size, counts match;
+*                the free list holds as many blocks as the walk found, each a free
+*                block with the zone's keyed sum, linked both ways (fnode_ok);
+*                lookaside lists hold parked blocks of their size with their
+*                keyed sums (la_ok), counts match;
 *                the number of allocated blocks matches the statistics.
 *              Broken structure returns LIB$_BADZONE (the zone cannot be
 *              trusted any more); intact structure with damaged tags returns
 *              LIB$_BADTAGVAL (some block was overrun). The list walks examine
-*              every entry before they read it - its address first, then the
-*              entry -, read the link to the next one only from an entry that
-*              passed, and stop after as many entries as the area walk found
-*              blocks, so a damaged link can neither fault nor loop.
+*              every entry before they read through it - its address first,
+*              then the entry (fnode_ok, la_ok) -, read the link to the next
+*              one only from an entry that passed, and stop after as many
+*              entries as the area walk found blocks, so a damaged link can
+*              neither fault nor loop.
 *
 * Parameters:
 *
@@ -2435,6 +2730,7 @@ unsigned int lib$free_vm_page(const unsigned int *number_of_pagelets,
 *   Date        Designer    Coder        What was changed
 *   2026-12-05  Bruli       Claude       Header added
 *   2026-12-26  Bruli       Claude       List walks read a link only from an entry that passed; the step read through a bad one (fault at -O0 and with gcc 14 + ASan)
+*   2026-12-28  Bruli       Claude       Free blocks are examined with their keyed sum, parked blocks by la_ok
 *
 * Copyright: (C) Bruli, 2026
 *
@@ -2478,12 +2774,13 @@ static unsigned int verify_locked(zone *z)
             st = LIB$_BADZONE;
     }
     /* The free list. An entry is examined in full before anything is read
-     * through it (fnode_ok: its address, its header and footer, and that
-     * both neighbours lie in the zone and link back to it), and the link to
-     * the next entry is read only from one that passed. The step is not
-     * written as the third part of a for statement for that reason: there
-     * it runs after every pass through the body, also after the pass that
-     * found the entry to be no block of this zone. */
+     * through it (fnode_ok: its address, its header, footer and sum, and
+     * that both neighbours are free blocks of the zone that link back to
+     * it), and the link to the next entry is read only from one that
+     * passed. The step is not written as the third part of a for statement
+     * for that reason: there it runs after every pass through the body,
+     * also after the pass that found the entry to be no block of this zone
+     * - and read the link of whatever the entry was. */
     f = z->free_head;
     while (f && VRT$OK(st)) {
         if (!fnode_ok(z, f) || ++nfree_list > nblocks)
@@ -2491,18 +2788,13 @@ static unsigned int verify_locked(zone *z)
         else
             f = f->next;
     }
-    /* The lookaside lists, by the same rule. The tests are those LIB$GET_VM
-     * makes before it takes a parked block, in its order: the address
-     * first, so that nothing is read through a wild link. An address that
-     * is aligned and inside an area has its header and its link in mapped
-     * memory (at the worst the link lies in the header that ends the area). */
+    /* The lookaside lists, by the same rule and with the examination
+     * LIB$GET_VM makes before it takes a parked block (la_ok). */
     for (i = 0; i < MAX_LISTS && VRT$OK(st); i++) {
         char *b = z->la[i].head;
         uint64_t n = 0;
         while (b && VRT$OK(st)) {
-            if (((uintptr_t) b & (z->align - 1)) || !area_of(z, b) ||
-                ((blkhdr *) b)->magic != BLK_MAGIC || !(HEAD(b) & F_LOOKASIDE) ||
-                BSIZE(b) < z->la[i].bsize || ++n > nblocks)
+            if (!la_ok(z, &z->la[i], b) || ++n > nblocks)
                 st = LIB$_BADZONE;
             else
                 b = *(char **) (b + 16);

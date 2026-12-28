@@ -39,7 +39,7 @@ export LC_ALL=C
 export DEBIAN_FRONTEND=noninteractive
 
 PROG=${0##*/}
-VERSION=0.5.6
+VERSION=0.5.7
 
 # Test hook only (test/test_tools.sh): prefix for /etc and /usr/share paths.
 ROOTDIR=${NTLM_PREREQ_ROOT:-}

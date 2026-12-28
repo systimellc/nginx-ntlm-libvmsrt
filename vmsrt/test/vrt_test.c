@@ -120,8 +120,9 @@ static void test_zone_links(void)
     *(void **) ((char *) x - 16) = (void *) 16;  /* its link: wild             */
     CHECK(lib$verify_vm_zone(&zq) == LIB$_BADZONE,
           "LIB$VERIFY_VM_ZONE: wild lookaside link -> LIB$_BADZONE, no fault");
-    CHECK(lib$get_vm(&n, &y, &zq) == SS$_NORMAL && y == x &&
-          lib$get_vm(&n, &y, &zq) == LIB$_BADTAGVAL,
+    /* the link is in the parked block's keyed sum: the block that carries
+     * the wild link is refused itself, not only the one it leads to */
+    CHECK(lib$get_vm(&n, &y, &zq) == LIB$_BADTAGVAL,
           "LIB$GET_VM: wild lookaside link -> LIB$_BADTAGVAL, no fault");
     lib$delete_vm_zone(&zq);
 }

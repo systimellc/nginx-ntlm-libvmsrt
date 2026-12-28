@@ -11,8 +11,8 @@ The module is built for one nginx, and its package depends on exactly that one. 
 Needed: nginx 1.24 or later built with `--with-compat`, its `nginx-dev`, gcc and make; for `make check` also python3 and clang 16 or later. `install-prereqs.sh` installs all of it from the apt sources the machine has (a local mirror will do), and `--check` says what is missing without installing anything.
 
 ```sh
-tar xzf nginx-ntlm-libvmsrt-0.5.6.tar.gz       # into a path without spaces
-cd nginx-ntlm-libvmsrt-0.5.6
+tar xzf nginx-ntlm-libvmsrt-0.5.7.tar.gz       # into a path without spaces
+cd nginx-ntlm-libvmsrt-0.5.7
 
 sudo tools/install-prereqs.sh --dry-run        # look first
 sudo tools/install-prereqs.sh --checks         # --checks: also what "make check" needs

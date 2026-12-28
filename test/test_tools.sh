@@ -263,7 +263,7 @@ check "the linked module imports no routine of stdio, no string routine, no gete
     bash -c "! nm -D --undefined-only '$SO' | grep -qE ' (f?printf|s?n?printf|__[a-z]*printf_chk|fopen|fgets|fclose|sscanf|__isoc[0-9]*_sscanf|getenv|strlen|memcpy|memset|malloc|free)(@|\$)'"
 DEB=$(ls "$B"/nginx-ntlm-libvmsrt_*.deb 2>/dev/null)
 check "package built" [ -f "$DEB" ]
-check "package version" [ "$(dpkg-deb -f "$DEB" Version)" = "0.5.6-1+nginx1.26.3.3+deb13u7" ]
+check "package version" [ "$(dpkg-deb -f "$DEB" Version)" = "0.5.7-1+nginx1.26.3.3+deb13u7" ]
 check "package has the project's name" [ "$(dpkg-deb -f "$DEB" Package)" = "nginx-ntlm-libvmsrt" ]
 check "package breaks, conflicts with, replaces and recommends nothing" \
     [ -z "$(dpkg-deb -f "$DEB" Breaks)$(dpkg-deb -f "$DEB" Conflicts)$(dpkg-deb -f "$DEB" Replaces)$(dpkg-deb -f "$DEB" Recommends)" ]
@@ -383,7 +383,7 @@ build bu --repo "$RU"; rc=$?
 check "Ubuntu 26.04: build with --repo succeeds (log: $(tail -n 3 "$W/bu.log"))" [ $rc -eq 0 ]
 check "Ubuntu 26.04: release recognised" has "Ubuntu 26.04 (resolute)" "$W/bu.log"
 UDEB=$(ls "$RU"/nginx-ntlm-libvmsrt_*.deb 2>/dev/null)
-check "Ubuntu 26.04: module version" [ "$(dpkg-deb -f "$UDEB" Version)" = "0.5.6-1+nginx1.28.3.2ubuntu1.8" ]
+check "Ubuntu 26.04: module version" [ "$(dpkg-deb -f "$UDEB" Version)" = "0.5.7-1+nginx1.28.3.2ubuntu1.8" ]
 check "Ubuntu 26.04: module depends on Ubuntu's nginx ABI" \
     [ "$(dpkg-deb -f "$UDEB" Depends)" = "$U_ABI, libc6 (>= 2.34)" ]
 check "Ubuntu 26.04: repository for resolute" has "^Suite: resolute$" "$RU/Release"

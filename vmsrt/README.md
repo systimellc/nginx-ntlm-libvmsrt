@@ -216,19 +216,39 @@ Checksum and canaries are keyed with the block address and a random secret
 per zone (`getrandom`, non-blocking; without entropy, address and time are
 used). A copied or guessed header therefore fails the check.
 
+A block that is not allocated carries a keyed sum of its own. A free block
+ends with it, in front of the footer that repeats its size: a sum of the
+secret, the block's address and its size. A block parked on a lookaside
+list has it in its header: a sum of the secret, its address, its size and
+its link to the block parked before it. Neither lies in the bytes a caller
+had, so a free fill stays whole. A size or a link written over, or a free
+block built in a caller's bytes, does not pass: who can only write cannot
+make the sum.
+
+The links of a free block are not in its sum. They are held by the form of
+the list: neighbours name each other, the head has no node before it, and
+the list ends at the last of the nodes the zone counts. Links written so
+that the list is a ring, or ends early, are refused; `LIB$GET_VM` neither
+walks without end nor loses the blocks behind the cut.
+
 Header and trailer are checked in every memory routine once the block is
-allocated:
+allocated, and an entry of a list before it is used:
 
 - **`LIB$FREE_VM`:** the block itself and its neighbours. A damaged block is
   *not* freed (`LIB$_BADTAGVAL`); a size that does not match is refused with
   `LIB$_BADBLOSIZ`.
-- **`LIB$GET_VM`:** the neighbours of the block it hands out.
+- **`LIB$GET_VM`:** the entry of the free list or of a lookaside list it
+  is about to take - its place, its sum, for a free block the nodes it
+  names - and the blocks at its two ends. All of it before the block is
+  taken: a block next to damage is not handed out, and the lists stay as
+  they were (`LIB$_BADTAGVAL`).
 - **`LIB$VERIFY_VM_ZONE`:** every block (`LIB$_BADTAGVAL` or `LIB$_BADZONE`).
-  Links in free and lookaside lists are checked against the areas before
-  they are followed, and the length of the lists is bounded: a damaged link
-  gives `LIB$_BADZONE`, not a crash and not an endless loop. `LIB$GET_VM`
-  checks a lookaside link the same way (`LIB$_BADTAGVAL`).
-- **`LIB$SHOW_VM_ZONE`:** lists damaged blocks.
+  Every entry of the free list and of the lookaside lists is examined as
+  `LIB$GET_VM` examines it before its link is followed, and the length of
+  the lists is bounded: a damaged entry gives `LIB$_BADZONE`, not a crash
+  and not an endless loop.
+- **`LIB$SHOW_VM_ZONE`:** lists damaged blocks, and of the free list the
+  entries that pass that examination.
 - **`VRT$VM_CHECK`:** checks a single block on request.
 - **STR$ routines:** check every dynamic string (CLASS_D) before reading,
   changing or freeing it; a damaged one ends the process with a report
@@ -258,8 +278,8 @@ a traceback.)
 Where: every STR$ routine, `LIB$MOVC5_64` (a descriptor that is no 64-bit
 string descriptor; a missing argument is still `LIB$_WRONUMARG`, as LIB$
 returns it on OpenVMS) and the `VRT$ARRAY_*` routines (no descriptor, a
-class that is no array class, a number of dimensions outside 1 to 255, a
-descriptor `VRT$ARRAY_FREE` did not allocate). An address `LIB$MOVC3` or
+class that is no array class, no dimensions - a descriptor has 1 to 255 -,
+a descriptor `VRT$ARRAY_FREE` did not allocate). An address `LIB$MOVC3` or
 `LIB$MOVC5` is given is an argument and still answered with a status, and
 so is everything about the data.
 
@@ -409,6 +429,7 @@ make check-syms # nothing taken from outside VMSRT but what calls.txt and toolch
 | Test | What it checks |
 |---|---|
 | `test/vrt_test` (`_plain` at -O2, `_O0`, and ASan/UBSan) | zones, array descriptors and strings, 139 checks in three builds (optimised, without optimisation, and with the sanitizers): what a zone refuses, header and trailer of every block, damaged links of the free list and of the lookaside lists (refused before they are followed), the proof from the kernel that no area can be executed and that a guard page follows each, class A and NCA arrays, `STR$` on class S, D and VS strings, and that a descriptor `STR$` does not read ends the process |
+| `test/vrt_lists_test` (ASan/UBSan), `test/vrt_lists_test_O0` | the entries of a zone's lists and the dimensions of an array, 68 checks in two builds (with the sanitizers, and without optimisation): links, sizes and footers of free and parked blocks written over the way a write past the end of the block in front would, free blocks built in a caller's bytes, a sum copied or left behind, the end of an area, a free list made a ring or cut short - each refused, nothing stored where a link points, the lists as they were - and array descriptors of 32 and of 255 dimensions |
 | `test/vrt_mem_test` (ASan/UBSan) | the block moves and what rests on them, 185 checks: MOVC (88 209 overlap cases against a reference; every way a block can be moved or filled), moves beyond 65 535 bytes, zones under threads, what `STR$` and the byte routines answer, the report of every kind of program error (each in a child that has to end by it), and writes into guard pages |
 | `test/vrt_mem_test_lib`, `test/vrt_mem_test_O0` | the same test without a sanitizer, so that long blocks go through `REP MOVSB` and `REP STOSB` as they do in the library: linked with `libvmsrt.a` as it is built, and compiled without optimisation |
 | `test/ots_sdesc64_test_O0`, `_O2` | `OTS$MOVE3/MOVE5`, `STR$ANALYZE_SDESC_64`, and that `STR$` reads a 32-bit descriptor as one whatever its padding holds |
@@ -448,7 +469,7 @@ against VMSRT 0.4.0 has to know these:
 | A varying string read whose current length is above its maximum | read as its maximum | the process ends |
 | A class S string with a length and no pointer; a varying string without its length word | read as the empty string | the process ends |
 | `LIB$MOVC5_64`: a descriptor that is no 64-bit string descriptor, a length without a pointer, a range past the end of the address space | `LIB$_INVSTRDES`, `SS$_ACCVIO` | the process ends; a source longer than the address space is no longer cut |
-| `VRT$ARRAY_*`: no descriptor, no array class, 0 or more than 255 dimensions; `VRT$ARRAY_FREE` of an array it did not allocate | `SS$_ACCVIO`, `SS$_BADPARAM`, `LIB$_BADBLOADR` | the process ends |
+| `VRT$ARRAY_*`: no descriptor, no array class, no dimensions; `VRT$ARRAY_FREE` of an array it did not allocate | `SS$_ACCVIO`, `SS$_BADPARAM`, `LIB$_BADBLOADR` | the process ends |
 | `STR$_NORMAL` | 1 (the value of `SS$_NORMAL`) | `0x00248001`, facility 36 |
 | `STR$POSITION`: a substring of no length | the start position, however large | the smaller of the start position and the length + 1 |
 | `STR$FIND_FIRST_NOT_IN_SET`: a set of no characters | 1 | 0 |
@@ -469,9 +490,14 @@ copy holds its routines for memory and strings, for Linux.
 
 Changed in this copy:
 
-- **The zone allocator checks the links of the free list before it follows
-  them** (`fnode_ok` in `src/vm_zone.c`): a damaged list is reported, not
-  followed, and `LIB$GET_VM` answers it with `LIB$_BADTAGVAL`.
+- **The zone allocator examines an entry of its lists before it uses it**
+  (`fnode_ok`, `la_ok`, `neighbours_ok` in `src/vm_zone.c`): a free and a
+  parked block carry a keyed sum, the free list is held to its form, and a
+  block is examined where it lies before it is taken. A damaged entry is
+  reported, not followed, and `LIB$GET_VM` answers it with
+  `LIB$_BADTAGVAL`.
+- **An array descriptor has 1 to 255 dimensions**, all that `DSC$B_DIMCT`
+  holds.
 - **`LIB$VERIFY_VM_ZONE` and `LIB$SHOW_VM_ZONE` follow no link they have
   not examined.** A link to an odd address inside the zone is found; the
   test runs in a build without optimisation as well, so that "no fault"
